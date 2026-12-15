@@ -24,6 +24,32 @@ BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+IS_WINDOWS = os.name == "nt"
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_DEFAULT_WINDOWS_PATHEXT = (".com", ".exe", ".bat", ".cmd")
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"),
+        "Bearer [redacted]",
+    ),
+    (
+        re.compile(r"\b(?:sk|oc)[_-][A-Za-z0-9_-]{6,}"),
+        "[redacted]",
+    ),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}"),
+        "[redacted]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+            r"token|authorization|password|secret)"
+            r"([\"']?\s*[:=]\s*[\"']?)"
+            r"([^\"'\s,;}]+)"
+        ),
+        r"\1\2[redacted]",
+    ),
+)
 
 
 class HttpFailure(RuntimeError):
@@ -66,6 +92,14 @@ class ProviderQuota:
         return min(values) if values else None
 
 
+def redact_sensitive(text: object) -> str:
+    """Mask credential-like fragments before they reach logs or reports."""
+    value = str(text)
+    for pattern, replacement in _SECRET_PATTERNS:
+        value = pattern.sub(replacement, value)
+    return value
+
+
 def error_group(
     provider: str,
     title: str,
@@ -77,7 +111,7 @@ def error_group(
     return ProviderQuota(
         provider=provider,
         title=title,
-        error=str(message),
+        error=redact_sensitive(message),
         accent=accent,
         icon="dialog-error",
         details=details or [],
@@ -130,10 +164,31 @@ def format_reset(reset_at: dt.datetime | None, now: dt.datetime | None = None) -
 
 
 def _config_paths():
+    paths: list[Path] = []
     override = os.environ.get("AI_AGENT_QUOTAS_CONFIG", "").strip()
     if override:
-        yield Path(override).expanduser()
-    yield HOME / ".config" / "ai-agent-quotas.json"
+        paths.append(Path(override).expanduser())
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            base = Path(appdata).expanduser()
+            paths.append(base / "ai-agent-quotas" / "config.json")
+            paths.append(base / "ai-agent-quotas.json")
+        else:
+            paths.append(HOME / "AppData" / "Roaming" / "ai-agent-quotas" / "config.json")
+    paths.append(HOME / ".config" / "ai-agent-quotas.json")
+    seen: set[str] = set()
+    for path in paths:
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            yield path
+
+
+def _config_hint() -> str:
+    if IS_WINDOWS:
+        return r"%APPDATA%\ai-agent-quotas\config.json"
+    return "~/.config/ai-agent-quotas.json"
 
 
 def load_config() -> dict:
@@ -180,6 +235,23 @@ def _gnome_proxy() -> str:
     return ""
 
 
+def _system_proxy() -> str:
+    if not IS_WINDOWS:
+        return ""
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return ""
+    if not isinstance(proxies, dict):
+        return ""
+    normalized = {str(key).lower(): value for key, value in proxies.items()}
+    for scheme in ("https", "http"):
+        proxy = _normalize_proxy(normalized.get(scheme, ""))
+        if proxy:
+            return proxy
+    return ""
+
+
 def proxy_candidates() -> list[str]:
     config = load_config()
     values = [config.get("proxy", "")]
@@ -193,6 +265,7 @@ def proxy_candidates() -> list[str]:
     ):
         values.append(os.environ.get(key, ""))
     values.append(_gnome_proxy())
+    values.append(_system_proxy())
     result: list[str] = []
     for value in values:
         proxy = _normalize_proxy(value)
@@ -209,9 +282,29 @@ def preferred_proxy() -> str:
     return ""
 
 
-def augmented_path() -> str:
-    parts = [
-        os.environ.get("PATH", ""),
+def _path_separator() -> str:
+    return ";" if IS_WINDOWS else ":"
+
+
+def _extra_path_entries() -> list[str]:
+    if IS_WINDOWS:
+        entries = [
+            str(HOME / ".local/bin"),
+            str(HOME / ".opencode/bin"),
+            str(HOME / ".npm-global/bin"),
+            str(HOME / ".bun/bin"),
+            str(HOME / ".antigravity/bin"),
+        ]
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            entries.append(str(Path(appdata).expanduser() / "npm"))
+        localappdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if localappdata:
+            local = Path(localappdata).expanduser()
+            entries.append(str(local / "Programs" / "Antigravity" / "bin"))
+            entries.append(str(local / "Microsoft" / "WindowsApps"))
+        return entries
+    return [
         "/usr/local/sbin",
         "/usr/local/bin",
         "/usr/sbin",
@@ -224,11 +317,27 @@ def augmented_path() -> str:
         str(HOME / ".bun/bin"),
         "/opt/homebrew/bin",
     ]
-    seen: list[str] = []
-    for part in ":".join(parts).split(":"):
-        if part and part not in seen:
-            seen.append(part)
-    return ":".join(seen)
+
+
+def augmented_path() -> str:
+    separator = _path_separator()
+    entries = [
+        part for part in os.environ.get("PATH", "").split(separator) if part
+    ]
+    entries.extend(_extra_path_entries())
+    seen: set[str] = set()
+    result: list[str] = []
+    for entry in entries:
+        if IS_WINDOWS:
+            entry = entry.strip().strip('"')
+        if not entry:
+            continue
+        key = entry.lower() if IS_WINDOWS else entry
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(entry)
+    return separator.join(result)
 
 
 def _extract_json(text: str):
@@ -274,7 +383,7 @@ def _parse_time(value) -> dt.datetime | None:
 def _http_error_text(exc: HttpFailure) -> str:
     body = (exc.body or "").strip()
     if "browser_signature_banned" in body:
-        return "request blocked by Cloudflare; set a proxy in ~/.config/ai-agent-quotas.json"
+        return f"request blocked by Cloudflare; set a proxy in {_config_hint()}"
     try:
         data = json.loads(body)
     except ValueError:
@@ -283,16 +392,16 @@ def _http_error_text(exc: HttpFailure) -> str:
         for key in ("error_description", "message", "detail", "error"):
             value = data.get(key)
             if isinstance(value, str) and value.strip():
-                return value.strip()[:200]
+                return redact_sensitive(value.strip())[:200]
             if isinstance(value, dict):
                 nested = value.get("message")
                 if isinstance(nested, str) and nested.strip():
-                    return nested.strip()[:200]
+                    return redact_sensitive(nested.strip())[:200]
     if body and not body.startswith("<"):
-        return f"HTTP {exc.status}: {body[:200]}"
+        return f"HTTP {exc.status}: {redact_sensitive(body)[:200]}"
     if exc.status:
         return f"HTTP {exc.status}"
-    return str(exc)[:200]
+    return redact_sensitive(str(exc))[:200]
 
 
 def _request_json(
@@ -355,42 +464,112 @@ def _fetch_json(
     raise HttpFailure("request failed")
 
 
-def find_agy() -> str:
-    candidates = [
-        os.environ.get("AGY_BIN", ""),
-        str(HOME / ".local/bin/agy"),
-        "/opt/homebrew/bin/agy",
-        "/usr/local/bin/agy",
-        str(HOME / ".antigravity/bin/agy"),
-        "/Applications/Antigravity.app/Contents/MacOS/agy",
-    ]
+def _windows_pathext() -> list[str]:
+    extensions: list[str] = []
+    for part in os.environ.get("PATHEXT", "").split(";"):
+        ext = part.strip().lower()
+        if not ext:
+            continue
+        if not ext.startswith("."):
+            ext = "." + ext
+        if ext not in extensions:
+            extensions.append(ext)
+    for ext in _DEFAULT_WINDOWS_PATHEXT:
+        if ext not in extensions:
+            extensions.append(ext)
+    return extensions
+
+
+def _candidate_paths(base: Path) -> list[Path]:
+    if not IS_WINDOWS or base.suffix:
+        return [base]
+    return [base.with_name(base.name + ext) for ext in _windows_pathext()] + [base]
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    if IS_WINDOWS:
+        return path.suffix.lower() in _windows_pathext()
+    return os.access(path, os.X_OK)
+
+
+def _first_executable(candidates: list[str], name: str) -> str:
     for candidate in candidates:
         if not candidate:
             continue
-        path = Path(candidate).expanduser()
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-    return shutil.which("agy") or ""
+        base = Path(candidate).expanduser()
+        for path in _candidate_paths(base):
+            if _is_executable_file(path):
+                return str(path)
+    found = shutil.which(name, path=augmented_path())
+    return found or ""
+
+
+def find_agy() -> str:
+    candidates = [os.environ.get("AGY_BIN", "")]
+    if IS_WINDOWS:
+        candidates.extend(
+            [
+                str(HOME / ".local/bin/agy"),
+                str(HOME / ".antigravity/bin/agy"),
+                str(HOME / ".npm-global/bin/agy"),
+            ]
+        )
+        localappdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if localappdata:
+            local = Path(localappdata).expanduser()
+            candidates.extend(
+                [
+                    str(local / "Programs/Antigravity/bin/agy"),
+                    str(local / "Antigravity/bin/agy"),
+                ]
+            )
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            candidates.append(str(Path(appdata).expanduser() / "npm/agy"))
+    else:
+        candidates.extend(
+            [
+                str(HOME / ".local/bin/agy"),
+                "/opt/homebrew/bin/agy",
+                "/usr/local/bin/agy",
+                str(HOME / ".antigravity/bin/agy"),
+                "/Applications/Antigravity.app/Contents/MacOS/agy",
+            ]
+        )
+    return _first_executable(candidates, "agy")
 
 
 def find_codex() -> str:
-    candidates = [
-        str(HOME / ".local/bin/codex"),
-        str(HOME / ".npm-global/bin/codex"),
-        "/usr/local/bin/codex",
-        "/opt/homebrew/bin/codex",
-        "/usr/lib/chatgpt/resources/codex",
-        str(HOME / ".codex/plugins/.plugin-appserver/codex"),
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-    ]
-    for candidate in candidates:
-        path = Path(candidate).expanduser()
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-    return shutil.which("codex") or ""
+    if IS_WINDOWS:
+        candidates = [
+            str(HOME / ".local/bin/codex"),
+            str(HOME / ".npm-global/bin/codex"),
+            str(HOME / ".codex/plugins/.plugin-appserver/codex"),
+        ]
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            candidates.append(str(Path(appdata).expanduser() / "npm/codex"))
+    else:
+        candidates = [
+            str(HOME / ".local/bin/codex"),
+            str(HOME / ".npm-global/bin/codex"),
+            "/usr/local/bin/codex",
+            "/opt/homebrew/bin/codex",
+            "/usr/lib/chatgpt/resources/codex",
+            str(HOME / ".codex/plugins/.plugin-appserver/codex"),
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        ]
+    return _first_executable(candidates, "codex")
 
 
 def find_terminal() -> str:
+    if IS_WINDOWS:
+        return ""
     for candidate in ("gnome-terminal", "kgx", "x-terminal-emulator", "xterm"):
         path = shutil.which(candidate)
         if path:
@@ -519,6 +698,42 @@ def _parse_agy_response_text(text: str) -> list[ProviderQuota]:
     return result
 
 
+def _set_env_default(env: dict[str, str], key: str, value: str) -> None:
+    if IS_WINDOWS:
+        upper = key.upper()
+        if any(existing.upper() == upper for existing in env):
+            return
+    else:
+        if key in env:
+            return
+    env[key] = value
+
+
+def _set_env_path(env: dict[str, str], value: str) -> None:
+    if IS_WINDOWS:
+        for existing in list(env):
+            if existing.upper() == "PATH":
+                del env[existing]
+    env["PATH"] = value
+
+
+def _run_cli(
+    argv: list[str], timeout: float, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+    }
+    if IS_WINDOWS and CREATE_NO_WINDOW:
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    return subprocess.run(argv, **kwargs)
+
+
 def fetch_antigravity(timeout: float = DEFAULT_TIMEOUT) -> list[ProviderQuota]:
     binary = find_agy()
     if not binary:
@@ -531,22 +746,21 @@ def fetch_antigravity(timeout: float = DEFAULT_TIMEOUT) -> list[ProviderQuota]:
             )
         ]
     env = os.environ.copy()
-    env["PATH"] = augmented_path()
+    _set_env_path(env, augmented_path())
     proxy = preferred_proxy()
     if proxy:
-        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-            env.setdefault(key, proxy)
-        env.setdefault("NO_PROXY", "localhost,127.0.0.1")
-        env.setdefault("no_proxy", "localhost,127.0.0.1")
-    try:
-        proc = subprocess.run(
-            [binary, "usage", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-            stdin=subprocess.DEVNULL,
+        proxy_keys = (
+            ("HTTPS_PROXY", "HTTP_PROXY")
+            if IS_WINDOWS
+            else ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
         )
+        for key in proxy_keys:
+            _set_env_default(env, key, proxy)
+        no_proxy_keys = ("NO_PROXY",) if IS_WINDOWS else ("NO_PROXY", "no_proxy")
+        for key in no_proxy_keys:
+            _set_env_default(env, key, "localhost,127.0.0.1")
+    try:
+        proc = _run_cli([binary, "usage", "--json"], timeout, env)
     except subprocess.TimeoutExpired:
         return [
             error_group(
@@ -568,7 +782,11 @@ def fetch_antigravity(timeout: float = DEFAULT_TIMEOUT) -> list[ProviderQuota]:
     output = proc.stdout or ""
     if proc.returncode != 0:
         detail = (proc.stderr or output).strip()
-        detail = detail.splitlines()[-1][:200] if detail else f"exit code {proc.returncode}"
+        detail = (
+            redact_sensitive(detail.splitlines()[-1])[:200]
+            if detail
+            else f"exit code {proc.returncode}"
+        )
         return [
             error_group(
                 "antigravity",
@@ -761,25 +979,35 @@ def fetch_codex(timeout: float = DEFAULT_TIMEOUT) -> list[ProviderQuota]:
     ]
 
 
-def _opencode_auth_paths():
-    paths = []
+def _opencode_state_dirs():
+    dirs: list[Path] = []
     data_home = os.environ.get("XDG_DATA_HOME", "").strip()
     if data_home:
-        paths.append(Path(data_home).expanduser() / "opencode" / "auth.json")
-    paths.extend(
+        dirs.append(Path(data_home).expanduser() / "opencode")
+    if IS_WINDOWS:
+        for env_name in ("APPDATA", "LOCALAPPDATA"):
+            base = os.environ.get(env_name, "").strip()
+            if base:
+                dirs.append(Path(base).expanduser() / "opencode")
+    dirs.extend(
         [
-            HOME / ".local/share/opencode/auth.json",
-            HOME / ".config/opencode/auth.json",
-            HOME / ".opencode/auth.json",
-            HOME / "Library/Application Support/opencode/auth.json",
+            HOME / ".local/share/opencode",
+            HOME / ".config/opencode",
+            HOME / ".opencode",
+            HOME / "Library/Application Support/opencode",
         ]
     )
-    seen = set()
-    for path in paths:
+    seen: set[str] = set()
+    for path in dirs:
         key = str(path)
         if key not in seen:
             seen.add(key)
             yield path
+
+
+def _opencode_auth_paths():
+    for directory in _opencode_state_dirs():
+        yield directory / "auth.json"
 
 
 def _key_from_entry(entry) -> str:
@@ -797,39 +1025,81 @@ def _key_from_entry(entry) -> str:
     return ""
 
 
+def _is_active_credential(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true")
+    return False
+
+
+def _key_from_db_value(value) -> str:
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", "replace")
+    else:
+        text = str(value)
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    key = _key_from_entry(parsed)
+    if key:
+        return key
+    match = re.search(r"oc_sk_[A-Za-z0-9_\-]+", text)
+    if match:
+        return match.group(0)
+    return ""
+
+
+_OPENCODE_DB_INTEGRATIONS = ("opencode", "opencode-go")
+_OPENCODE_DB_LABELS = ("opencode-go", "opencode go", "opencode_go")
+
+
 def _key_from_opencode_db() -> str:
-    candidates = [
-        HOME / ".local/share/opencode/opencode.db",
-        HOME / ".config/opencode/opencode.db",
-    ]
-    for path in candidates:
+    for directory in _opencode_state_dirs():
+        path = directory / "opencode.db"
         if not path.is_file():
             continue
+        connection = None
         try:
-            connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+            connection = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro", uri=True, timeout=2
+            )
             columns = [
                 row[1] for row in connection.execute("pragma table_info(credential)")
             ]
             if "value" not in columns:
                 continue
-            for row in connection.execute("select label, value from credential"):
-                label, value = row
-                text = value.decode() if isinstance(value, bytes) else str(value)
-                haystack = f"{label} {text}".lower()
-                if "opencode-go" not in haystack and "opencode go" not in haystack:
+            fields = ["value"]
+            for name in ("integration_id", "active", "label"):
+                if name in columns:
+                    fields.append(name)
+            selected = ", ".join(fields)
+            for row in connection.execute(f"select {selected} from credential"):
+                record = dict(zip(fields, row))
+                if "active" in record and not _is_active_credential(record["active"]):
                     continue
-                match = re.search(r"oc_sk_[A-Za-z0-9_\-]+", text)
-                if match:
-                    return match.group(0)
-                try:
-                    parsed = json.loads(text)
-                except ValueError:
-                    continue
-                key = _key_from_entry(parsed)
+                if "integration_id" in record:
+                    integration = str(record["integration_id"] or "").strip().lower()
+                    if integration not in _OPENCODE_DB_INTEGRATIONS:
+                        continue
+                else:
+                    label = str(record.get("label") or "").strip().lower()
+                    if label not in _OPENCODE_DB_LABELS:
+                        continue
+                key = _key_from_db_value(record["value"])
                 if key:
                     return key
         except Exception:
             continue
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
     return ""
 
 
@@ -849,11 +1119,6 @@ def opencode_key() -> str:
             key = _key_from_entry(data.get(name))
             if key:
                 return key
-        for name, entry in data.items():
-            if "go" in str(name).lower():
-                key = _key_from_entry(entry)
-                if key:
-                    return key
     return _key_from_opencode_db()
 
 
@@ -1000,7 +1265,7 @@ def render_plain(groups: list[ProviderQuota]) -> str:
     for group in groups:
         lines.append(group.title)
         if group.error:
-            lines.append(f"  ⚠ {group.error}")
+            lines.append(f"  ⚠ {redact_sensitive(group.error)}")
         else:
             for window in group.windows:
                 lines.append("  " + window.row_text(now))
@@ -1017,9 +1282,9 @@ def to_json(groups: list[ProviderQuota]) -> dict:
             {
                 "provider": group.provider,
                 "title": group.title,
-                "error": group.error,
+                "error": redact_sensitive(group.error),
                 "accent": group.accent,
-                "details": group.details,
+                "details": [redact_sensitive(item) for item in group.details],
                 "windows": [
                     {
                         "key": window.key,

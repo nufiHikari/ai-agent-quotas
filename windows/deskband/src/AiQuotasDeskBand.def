@@ -1,0 +1,4 @@
+LIBRARY AiQuotasDeskBand
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
