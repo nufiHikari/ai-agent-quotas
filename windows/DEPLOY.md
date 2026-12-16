@@ -74,6 +74,8 @@ C:\Program Files\AI Agent Quotas\              # 管理员安装，普通用户�
 
 后台必须由当前用户的桌面会话运行（`Local\` 命名事件/互斥量与 Explorer 同会话）。建议用 `pythonw.exe` 启动以避免控制台窗口。
 
+默认监视 `delta-app.exe` 和 `zed.exe`：任一进程运行即保持显示，全部退出后防抖 1.5 秒隐藏。`--process <IMAGE>`（可重复）会**覆盖**默认列表，只监视显式给定的进程；`--no-watch` 禁用进程监视、始终显示并按间隔刷新。
+
 ### 首次手动验证（前台）
 
 ```powershell
@@ -82,6 +84,7 @@ C:\Program Files\AI Agent Quotas\              # 管理员安装，普通用户�
 ```
 
 - `host` 默认单实例；若已有实例运行，会记录日志并以 0 退出。
+- 默认监视 `delta-app.exe` 与 `zed.exe`；可用 `--process custom.exe`（可重复）覆盖列表，或用 `--no-watch` 始终显示。
 - 按 `Ctrl+C` 退出会写 `visible=false` 并关闭进程。
 - 不要同时启动多个 host；互斥量保证只保留一个。
 
@@ -91,7 +94,7 @@ C:\Program Files\AI Agent Quotas\              # 管理员安装，普通用户�
 
 - 目标：`"%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe" "D:\src\ai-agent-quotas\windows\host\ai_quotas_win.py" host`
 - 起始位置：`D:\src\ai-agent-quotas`
-- 可选项：`--process zed.exe --process delta-app.exe` 追加监视进程；`--no-watch` 不监视 Delta 而始终显示；`--interval 300` 覆盖自动刷新秒数。
+- 可选项：默认已监视 `delta-app.exe` 和 `zed.exe`；`--process <IMAGE>`（可重复）显式覆盖监视列表；`--no-watch` 不监视进程而始终显示；`--interval 300` 覆盖自动刷新秒数。
 
 也可在“任务计划程序”创建“登录时”任务（当前用户、无需管理员）运行同一命令。
 
@@ -142,20 +145,21 @@ $host = "D:\src\ai-agent-quotas\windows\host\ai_quotas_win.py"
    注册项只包括本组件 CLSID `{6F2B8C1E-4A7D-4E93-9C5B-1D8E7A3F2B64}`、CATID_DeskBand、Toolbar 列表值和 Approved 值；不复制文件，不重启 Explorer，不动其他工具栏（包括旧 WinSwiftBar 的 CLSID）。
 3. 手动重启 Explorer（任务管理器 → Windows 资源管理器 → 重新启动）或注销重新登录，让工具栏列表刷新。
 4. 右键任务栏空白处 → “工具栏 / Toolbars” → 勾选 **AI Quotas**。
-5. 启动 Delta（`delta-app.exe`）。host 检测到进程后写入 `visible=true`，任务栏出现 `AI …` 并在首次采集完成后更新为 `AI NN%`。
+5. 启动 Delta 或 Zed（默认监视 `delta-app.exe`、`zed.exe`）。host 检测到任一被监视进程后写入 `visible=true`，任务栏出现 `AI …` 并在首次采集完成后更新为 `AI NN%`。
 
 ## 5. 运行行为与人工验收
 
 ### 验收清单
 
-- [ ] Delta 未运行时任务栏不显示本条目或条目折叠不可见；`host.log` 中没有采集日志。
-- [ ] 启动 Delta（可有多个 `delta-app.exe`）：1–2 秒内出现 `AI …`，网络采集完成后变为 `AI NN%`。
+- [ ] 未启动 Delta 和 Zed 时任务栏不显示本条目或条目折叠不可见；`host.log` 中没有采集日志。
+- [ ] 启动 Delta 或 Zed（可有多个同名进程或两者同时运行）：1–2 秒内出现 `AI …`，网络采集完成后变为 `AI NN%`。
 - [ ] 剩余额度 ≥25% 显示绿色圆点；10%–24% 黄色；<10% 红色；任一 provider 错误时至少黄色。
 - [ ] 左键/右键点击条目打开详情弹窗；显示各 provider 标题、窗口百分比、重置时间、错误、更新时间；不抢焦点以外的异常行为，无额外任务栏按钮。
 - [ ] 点击 `Refresh now`（或 Enter/Space）：按钮变为 `Refreshing…`，随后更新时间/数据变化；后台未运行时显示 `Background host is not running.`。
 - [ ] host 停止后点击刷新不应启动任何进程，也不应导致 Explorer 崩溃。
 - [ ] 等待超过一个自动刷新周期（默认 5 分钟，可临时用 `--interval 60` 验证）：`updated_text` 更新；`host.log` 记录刷新结果。
-- [ ] 只关闭其中一个 Delta 进程：显示保持；关闭全部 Delta 进程后约 1.5–2 秒隐藏；在 1.5 秒内快速重新启动 Delta 不闪烁。
+- [ ] 仅关闭一个 Delta/Zed 进程（或关闭其中一个但另一个仍在运行）：显示保持；全部被监视进程退出后约 1.5–2 秒隐藏；在 1.5 秒内重新启动任一被监视进程不闪烁。
+- [ ] 使用 `--process <IMAGE>` 时只按显式给定的进程联动（不再默认监视 Delta/Zed）；使用 `--no-watch` 时无需启动 Delta/Zed 也保持显示。
 - [ ] 退出/强杀 host：正常 `stop` 会隐藏；强杀时冻结快照，超过 `stale_after_seconds` 后标签加 ` !`、圆点变黄。
 - [ ] 重启 Explorer：任务栏条目重新加载后按快照自动恢复；后台无需重启。
 - [ ] 断开网络后刷新失败：保留旧数据和 `AI NN% !`，弹窗显示 `Refresh failed: ...`（已脱敏），不泄露 token。
@@ -206,7 +210,7 @@ Explorer 会加载并锁定 DLL；替换前先：
 | 现象 | 检查 |
 |---|---|
 | 工具栏列表没有 AI Quotas | 运行 `%ProgramFiles%\AI Agent Quotas\scripts\status.ps1`（或仓库 `windows\scripts\status.ps1`）查看注册项是否齐全；确认注册指向 `%ProgramFiles%` 下的 DLL；是否已手动重启 Explorer；DLL 是否为 x64；是否被安全软件拦截 |
-| 有 AI Quotas 但一直不可见 | 是否启动 Delta；`host status` 的 Host/Visible/Snapshot；`%LOCALAPPDATA%\ai-agent-quotas\host.log`；`host.log` 是否提示另一个 host 已运行 |
+| 有 AI Quotas 但一直不可见 | 是否启动 Delta 或 Zed（或检查启动快捷方式是否用了 `--process` / `--no-watch`）；`host status` 的 Host/Visible/Snapshot；`%LOCALAPPDATA%\ai-agent-quotas\host.log`；`host.log` 是否提示另一个 host 已运行 |
 | 显示 `AI …` 不更新 | 后台首次采集仍在进行或全部 provider 失败；查看快照 `notice`/`host.log`；`host refresh` 手动触发 |
 | 标签带 ` !` | 刷新失败或超过 `stale_after_seconds` 未成功更新；见 `notice` 和日志 |
 | 点击 Refresh 显示 host 不在线 | `python ai_quotas_win.py status`；确认从 `shell:startup` 启动的是同一用户会话的 `pythonw.exe`；检查启动快捷方式路径 |

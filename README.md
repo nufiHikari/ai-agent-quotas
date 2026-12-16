@@ -16,7 +16,8 @@ python3 ai-quotas-tray.py --json
 
 The **AI Quotas** toolbar shows the lowest remaining percentage across providers.
 Click it for reset times, per-provider details and manual refresh. The Python
-host watches Delta by default and stops refreshing when Delta exits.
+host watches Delta and Zed by default. It keeps refreshing while either editor
+is running and hides the quotas 1.5 seconds after both exit.
 
 See the [Windows overview](windows/README.md) and [build, installation and
 removal guide](windows/DEPLOY.md). Building does not register the toolbar.

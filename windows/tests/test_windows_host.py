@@ -401,6 +401,31 @@ class SnapshotBuildTests(TempDirTestCase):
 
 
 class ProcessWatcherTests(unittest.TestCase):
+    def test_default_watches_delta_and_zed_case_insensitively(self):
+        self.assertEqual(
+            win_runtime.DEFAULT_PROCESS_NAMES, ("delta-app.exe", "zed.exe")
+        )
+        self.assertEqual(
+            ai_quotas_win.DEFAULT_PROCESS_NAMES, win_runtime.DEFAULT_PROCESS_NAMES
+        )
+        watcher = win_runtime.ProcessWatcher(lister=lambda: [])
+        self.assertEqual(watcher.names, ("delta-app.exe", "zed.exe"))
+        entries = [
+            (1, "delta-app.exe"),
+            (2, "zed.exe"),
+            (3, "ZED.EXE"),
+            (4, "zeditor.exe"),
+            (5, "code.exe"),
+            (6, "C:\\Apps\\Zed\\zed.exe"),
+        ]
+        self.assertEqual(watcher.matching_pids(entries), [1, 2, 3, 6])
+
+    def test_explicit_names_override_default_list(self):
+        watcher = win_runtime.ProcessWatcher(["code.exe"], lister=lambda: [])
+        self.assertEqual(watcher.names, ("code.exe",))
+        entries = [(1, "delta-app.exe"), (2, "zed.exe"), (3, "code.exe")]
+        self.assertEqual(watcher.matching_pids(entries), [3])
+
     def test_matches_multiple_pids_case_insensitively(self):
         watcher = win_runtime.ProcessWatcher(
             ["delta-app.exe", "Delta-App.exe", "helper"], lister=lambda: []
@@ -532,6 +557,59 @@ class QuotaHostTests(TempDirTestCase):
         snapshot = self.store.read()
         assert snapshot is not None
         self.assertEqual(snapshot["updated_ms"], int(clock.wall * 1000))
+
+    def test_any_watched_editor_keeps_visible_until_last_exits(self):
+        calls = []
+
+        def collector():
+            calls.append(1)
+            return make_groups(60)
+
+        state = {"entries": [(100, "delta-app.exe"), (200, "zed.exe")]}
+        watcher = win_runtime.ProcessWatcher(lister=lambda: state["entries"])
+        self.assertEqual(watcher.names, ("delta-app.exe", "zed.exe"))
+        host, _clock = self.make_host(collector, interval=300, debounce=1.5)
+        host.initialize()
+
+        def observe(now: float, entries: list[tuple[int, str]]) -> list[int]:
+            state["entries"] = entries
+            pids = watcher.running_pids()
+            host.update_presence(bool(pids), pids, now)
+            return pids
+
+        self.assertEqual(
+            observe(10.0, [(100, "delta-app.exe"), (200, "zed.exe")]), [100, 200]
+        )
+        host._perform_refresh("presence")
+        self.assertTrue(host.is_visible)
+
+        # Delta exits while Zed remains: stay visible without a hide timer.
+        self.assertEqual(observe(20.0, [(200, "zed.exe")]), [200])
+        self.assertTrue(host.is_visible)
+        observe(120.0, [(200, "zed.exe")])
+        self.assertTrue(host.is_visible)
+
+        # Multiple Zed processes: closing one keeps the display alive.
+        observe(130.0, [(201, "zed.exe"), (202, "ZED.EXE")])
+        observe(131.0, [(202, "ZED.EXE")])
+        self.assertTrue(host.is_visible)
+
+        # Last watched process exits: 1.5 s debounce, cancelled by a restart.
+        self.assertEqual(observe(140.0, []), [])
+        self.assertTrue(host.is_visible)
+        observe(141.4, [])
+        self.assertTrue(host.is_visible)
+        observe(141.5, [(300, "zed.exe")])
+        self.assertTrue(host.is_visible)
+        observe(150.0, [])
+        self.assertTrue(host.is_visible)
+        observe(151.5, [])
+        self.assertFalse(host.is_visible)
+        snapshot = self.store.read()
+        assert snapshot is not None
+        self.assertFalse(snapshot["visible"])
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(host.request_refresh("manual"))
 
     def test_exit_debounce_cancels_on_quick_restart_and_hides_after_timeout(self):
         calls = []
@@ -862,6 +940,55 @@ class CliAndStatusTests(TempDirTestCase):
         self.assertEqual(args.command, "host")
         self.assertEqual(args.processes, ["delta-app.exe", "zed"])
         self.assertEqual(args.interval, 90)
+        defaults = parser.parse_args(["host"])
+        self.assertIsNone(defaults.processes)
+        self.assertFalse(defaults.no_watch)
+        nowatch = parser.parse_args(["host", "--no-watch"])
+        self.assertTrue(nowatch.no_watch)
+
+    def test_host_cli_defaults_process_override_and_no_watch(self):
+        with mock.patch.object(ai_quotas_win, "run_host", return_value=0) as run:
+            self.assertEqual(
+                ai_quotas_win.main(
+                    ["host", "--interval", "120", "--data-dir", str(self.root / "a")]
+                ),
+                0,
+            )
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs["process_names"], ("delta-app.exe", "zed.exe"))
+            self.assertEqual(kwargs["process_names"], win_runtime.DEFAULT_PROCESS_NAMES)
+            self.assertTrue(kwargs["watch"])
+
+            run.reset_mock()
+            ai_quotas_win.main(
+                [
+                    "host",
+                    "--process",
+                    "custom.exe",
+                    "--interval",
+                    "120",
+                    "--data-dir",
+                    str(self.root / "b"),
+                ]
+            )
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs["process_names"], ("custom.exe",))
+            self.assertTrue(kwargs["watch"])
+
+            run.reset_mock()
+            ai_quotas_win.main(
+                [
+                    "host",
+                    "--no-watch",
+                    "--interval",
+                    "120",
+                    "--data-dir",
+                    str(self.root / "c"),
+                ]
+            )
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs["process_names"], win_runtime.DEFAULT_PROCESS_NAMES)
+            self.assertFalse(kwargs["watch"])
 
 
 if __name__ == "__main__":

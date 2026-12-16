@@ -2,9 +2,9 @@
 
 Only local Win32 objects are used: a session-local mutex for single-instance
 host ownership, two auto-reset events for refresh/stop requests, and a
-Toolhelp process snapshot for watching Delta processes.  No network access and
-no credential reads happen here.  Non-Windows fallbacks keep pure-Python tests
-importable.
+Toolhelp process snapshot for watching editor processes (Delta and Zed by
+default).  No network access and no credential reads happen here.  Non-Windows
+fallbacks keep pure-Python tests importable.
 """
 
 from __future__ import annotations
@@ -18,6 +18,10 @@ IS_WINDOWS = os.name == "nt"
 HOST_MUTEX_NAME = r"Local\AiAgentQuotas.HostMutex"
 REFRESH_EVENT_NAME = r"Local\AiAgentQuotas.RefreshEvent"
 STOP_EVENT_NAME = r"Local\AiAgentQuotas.StopEvent"
+
+# Single source of truth for the processes watched by default.  Any matching
+# process keeps quotas visible; all must exit before the debounced hide.
+DEFAULT_PROCESS_NAMES = ("delta-app.exe", "zed.exe")
 
 ERROR_ALREADY_EXISTS = 183
 EVENT_MODIFY_STATE = 0x0002
@@ -134,7 +138,7 @@ class ProcessWatcher:
 
     def __init__(
         self,
-        names: Iterable[str] = ("delta-app.exe",),
+        names: Iterable[str] = DEFAULT_PROCESS_NAMES,
         lister: Callable[[], Sequence[tuple[int, str]]] | None = None,
     ) -> None:
         cleaned: list[str] = []
@@ -146,7 +150,7 @@ class ProcessWatcher:
                 base = f"{base}.exe"
             if base not in cleaned:
                 cleaned.append(base)
-        self._names: tuple[str, ...] = tuple(cleaned) or ("delta-app.exe",)
+        self._names: tuple[str, ...] = tuple(cleaned) or DEFAULT_PROCESS_NAMES
         self._lister = lister or list_process_entries
 
     @property

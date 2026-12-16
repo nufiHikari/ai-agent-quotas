@@ -1,9 +1,10 @@
 """Windows background host for AI Agent Quotas.
 
 The host is the only process that talks to ``ai_quotas`` (and therefore the
-network or local provider credentials).  It watches for Delta processes, keeps
-a single instance per session, refreshes quotas automatically and on request,
-and writes a small sanitized display snapshot for the Explorer DeskBand.
+network or local provider credentials).  It watches for Delta and Zed
+processes (or an explicit --process list), keeps a single instance per session,
+refreshes quotas automatically and on request, and writes a small sanitized
+display snapshot for the Explorer DeskBand.
 
 Explorer itself never runs Python or performs network requests.
 """
@@ -41,7 +42,8 @@ from quota_snapshot import (  # noqa: E402
     summarize_groups,
 )
 
-DEFAULT_PROCESS_NAMES = ("delta-app.exe",)
+# Unified with win_runtime.ProcessWatcher's default and CLI help.
+DEFAULT_PROCESS_NAMES = win_runtime.DEFAULT_PROCESS_NAMES
 MIN_REFRESH_SECONDS = 60
 MAX_REFRESH_SECONDS = 86400
 DEBOUNCE_SECONDS = 1.5
@@ -248,7 +250,7 @@ class QuotaHost:
         pids: Sequence[int] = (),
         now_mono: float | None = None,
     ) -> None:
-        """Apply a Delta presence observation with 1.5 s exit debounce."""
+        """Apply a watched-process presence observation with 1.5 s exit debounce."""
         if now_mono is None:
             now_mono = self._mono()
         pid_list = list(pids or ())
@@ -261,7 +263,8 @@ class QuotaHost:
                     self._visible = True
                     self._write_locked()
                     self._log.info(
-                        "Delta detected (%d process(es)); showing quotas", len(pid_list)
+                        "Watched process detected (%d process(es)); showing quotas",
+                        len(pid_list),
                     )
                     self._request_refresh_locked("presence")
                 return
@@ -271,7 +274,8 @@ class QuotaHost:
             if self._stop_deadline is None:
                 self._stop_deadline = now_mono + self._debounce
                 self._log.info(
-                    "Delta not running; waiting %.1fs before hiding", self._debounce
+                    "Watched processes not running; waiting %.1fs before hiding",
+                    self._debounce,
                 )
                 return
             if now_mono >= self._stop_deadline:
@@ -281,7 +285,7 @@ class QuotaHost:
                 self._pending_reason = ""
                 self._next_due = None
                 self._write_locked()
-                self._log.info("Delta not running; hiding quotas")
+                self._log.info("Watched processes not running; hiding quotas")
                 self._cond.notify_all()
 
     def maybe_auto_refresh(self, now_mono: float | None = None) -> bool:
@@ -554,12 +558,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="processes",
         metavar="IMAGE",
-        help="process image to watch (repeatable; default delta-app.exe)",
+        help="process image to watch (repeatable; replaces default delta-app.exe + zed.exe)",
     )
     host_parser.add_argument(
         "--no-watch",
         action="store_true",
-        help="always keep quotas visible without watching Delta",
+        help="always keep quotas visible without watching Delta or Zed",
     )
     host_parser.add_argument(
         "--console",
